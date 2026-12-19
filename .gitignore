@@ -1,0 +1,34 @@
+# Local databases and backups: never publish private financial data.
+*.db
+*.sqlite
+*.sqlite3
+*.dump
+*.backup
+
+# Local secrets and environment files.
+.env
+.env.*
+!.env.example
+
+# Node tooling and logs.
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+
+# Build and test output.
+dist/
+build/
+coverage/
+
+# Supabase CLI local state.
+supabase/.temp/
+supabase/.branches/
+
+# Python/editor/OS caches.
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+.DS_Store
