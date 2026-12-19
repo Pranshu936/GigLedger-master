@@ -10,6 +10,9 @@ create table if not exists public.profiles (
   created_at timestamptz not null default now()
 );
 
+alter table public.profiles
+  add column if not exists onboarding_completed_at timestamptz;
+
 create table if not exists public.transactions (
   id uuid primary key default gen_random_uuid(),
   user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
@@ -120,17 +123,228 @@ create table if not exists public.goals (
   created_at timestamptz not null default now()
 );
 
+alter table public.transactions
+  add column if not exists receipt_path text,
+  add column if not exists receipt_name text;
+
+create table if not exists public.recurring_transactions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  description text not null check (char_length(description) between 1 and 80),
+  amount numeric(14, 2) not null check (amount > 0),
+  type text not null check (type in ('income', 'expense')),
+  category text not null check (char_length(category) between 1 and 80),
+  deductible boolean not null default false,
+  frequency text not null check (frequency in ('weekly', 'monthly', 'yearly')),
+  next_date date not null,
+  end_date date,
+  active boolean not null default true,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.goal_contributions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  goal_id uuid not null references public.goals (id) on delete cascade,
+  amount numeric(14, 2) not null check (amount > 0),
+  note text not null default '' check (char_length(note) <= 240),
+  contributed_on date not null default current_date,
+  created_at timestamptz not null default now()
+);
+
+create table if not exists public.tax_checklist (
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  tax_year integer not null check (tax_year between 2000 and 2200),
+  item_key text not null check (char_length(item_key) between 1 and 60),
+  completed boolean not null default false,
+  updated_at timestamptz not null default now(),
+  primary key (user_id, tax_year, item_key)
+);
+
+create table if not exists public.tax_reserve_contributions (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null default auth.uid() references auth.users (id) on delete cascade,
+  amount numeric(14, 2) not null check (amount > 0),
+  note text not null default '' check (char_length(note) <= 240),
+  contributed_on date not null default current_date,
+  created_at timestamptz not null default now()
+);
+
 create index if not exists clients_owner_idx on public.clients (user_id, created_at desc);
 create index if not exists projects_owner_idx on public.projects (user_id, created_at desc);
 create index if not exists invoices_owner_due_idx on public.invoices (user_id, due_date desc);
 create index if not exists goals_owner_idx on public.goals (user_id, created_at desc);
+create index if not exists recurring_transactions_due_idx on public.recurring_transactions (user_id, active, next_date);
+create index if not exists goal_contributions_goal_idx on public.goal_contributions (user_id, goal_id, contributed_on desc);
+create index if not exists tax_reserve_contributions_owner_idx on public.tax_reserve_contributions (user_id, contributed_on desc);
 
 alter table public.clients enable row level security;
 alter table public.projects enable row level security;
 alter table public.invoices enable row level security;
 alter table public.goals enable row level security;
+alter table public.recurring_transactions enable row level security;
+alter table public.goal_contributions enable row level security;
+alter table public.tax_checklist enable row level security;
+alter table public.tax_reserve_contributions enable row level security;
 revoke all on public.clients, public.projects, public.invoices, public.goals from anon, public;
 grant select, insert, update, delete on public.clients, public.projects, public.invoices, public.goals to authenticated;
+revoke all on public.recurring_transactions, public.goal_contributions, public.tax_checklist, public.tax_reserve_contributions from anon, public;
+grant select, insert, update, delete on public.recurring_transactions, public.tax_checklist to authenticated;
+grant select, insert on public.goal_contributions to authenticated;
+grant select, insert, delete on public.tax_reserve_contributions to authenticated;
+
+drop policy if exists "Users can manage their own recurring transactions" on public.recurring_transactions;
+create policy "Users can manage their own recurring transactions"
+  on public.recurring_transactions for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
+
+drop policy if exists "Users can read their own goal contributions" on public.goal_contributions;
+create policy "Users can read their own goal contributions"
+  on public.goal_contributions for select to authenticated
+  using ((select auth.uid()) = user_id);
+
+drop policy if exists "Users can add their own goal contributions" on public.goal_contributions;
+create policy "Users can add their own goal contributions"
+  on public.goal_contributions for insert to authenticated
+  with check (
+    (select auth.uid()) = user_id
+    and exists (
+      select 1 from public.goals
+      where goals.id = goal_contributions.goal_id
+        and goals.user_id = (select auth.uid())
+    )
+  );
+
+drop policy if exists "Users can manage their own tax checklist" on public.tax_checklist;
+create policy "Users can manage their own tax checklist"
+  on public.tax_checklist for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
+
+drop policy if exists "Users can manage their own tax reserve contributions" on public.tax_reserve_contributions;
+create policy "Users can manage their own tax reserve contributions"
+  on public.tax_reserve_contributions for all to authenticated
+  using ((select auth.uid()) = user_id)
+  with check ((select auth.uid()) = user_id);
+
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values ('gigledger-receipts', 'gigledger-receipts', false, 10485760, array['application/pdf', 'image/jpeg', 'image/png', 'image/webp'])
+on conflict (id) do update set
+  public = false,
+  file_size_limit = 10485760,
+  allowed_mime_types = excluded.allowed_mime_types;
+
+drop policy if exists "Users can read their own receipts" on storage.objects;
+create policy "Users can read their own receipts"
+  on storage.objects for select to authenticated
+  using (bucket_id = 'gigledger-receipts' and (storage.foldername(name))[1] = (select auth.uid())::text);
+
+drop policy if exists "Users can upload their own receipts" on storage.objects;
+create policy "Users can upload their own receipts"
+  on storage.objects for insert to authenticated
+  with check (bucket_id = 'gigledger-receipts' and (storage.foldername(name))[1] = (select auth.uid())::text);
+
+drop policy if exists "Users can replace their own receipts" on storage.objects;
+create policy "Users can replace their own receipts"
+  on storage.objects for update to authenticated
+  using (bucket_id = 'gigledger-receipts' and (storage.foldername(name))[1] = (select auth.uid())::text)
+  with check (bucket_id = 'gigledger-receipts' and (storage.foldername(name))[1] = (select auth.uid())::text);
+
+drop policy if exists "Users can delete their own receipts" on storage.objects;
+create policy "Users can delete their own receipts"
+  on storage.objects for delete to authenticated
+  using (bucket_id = 'gigledger-receipts' and (storage.foldername(name))[1] = (select auth.uid())::text);
+
+create or replace function public.generate_due_recurring_transactions()
+returns integer
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  schedule record;
+  occurrence_date date;
+  generated_count integer := 0;
+begin
+  if auth.uid() is null then
+    raise exception 'Sign in before generating scheduled transactions.';
+  end if;
+
+  for schedule in
+    select * from public.recurring_transactions
+    where user_id = auth.uid() and active and next_date <= current_date
+    order by next_date
+    for update
+  loop
+    occurrence_date := schedule.next_date;
+    while occurrence_date <= current_date
+      and (schedule.end_date is null or occurrence_date <= schedule.end_date)
+      and generated_count < 120
+    loop
+      insert into public.transactions (user_id, description, amount, type, category, date, deductible)
+      values (
+        schedule.user_id, schedule.description, schedule.amount, schedule.type,
+        schedule.category, occurrence_date, schedule.deductible
+      );
+      generated_count := generated_count + 1;
+      occurrence_date := case schedule.frequency
+        when 'weekly' then occurrence_date + 7
+        when 'monthly' then (occurrence_date + interval '1 month')::date
+        when 'yearly' then (occurrence_date + interval '1 year')::date
+      end;
+    end loop;
+
+    update public.recurring_transactions
+    set next_date = occurrence_date,
+        active = (end_date is null or occurrence_date <= end_date)
+    where id = schedule.id and user_id = schedule.user_id;
+  end loop;
+
+  return generated_count;
+end;
+$$;
+
+create or replace function public.add_goal_contribution(
+  p_goal_id uuid,
+  p_amount numeric,
+  p_note text default '',
+  p_contributed_on date default current_date
+)
+returns uuid
+language plpgsql
+security invoker
+set search_path = ''
+as $$
+declare
+  contribution_id uuid;
+begin
+  if auth.uid() is null then
+    raise exception 'Sign in before adding a savings contribution.';
+  end if;
+  if p_amount is null or p_amount <= 0 then
+    raise exception 'Contribution amount must be greater than zero.';
+  end if;
+  if p_contributed_on is null or p_contributed_on > current_date then
+    raise exception 'Contribution date cannot be in the future.';
+  end if;
+  if char_length(coalesce(p_note, '')) > 240 then
+    raise exception 'Contribution note must be 240 characters or fewer.';
+  end if;
+
+  update public.goals
+  set current_amount = current_amount + p_amount
+  where id = p_goal_id and user_id = auth.uid();
+  if not found then
+    raise exception 'Savings goal not found for this account.';
+  end if;
+
+  insert into public.goal_contributions (user_id, goal_id, amount, note, contributed_on)
+  values (auth.uid(), p_goal_id, p_amount, coalesce(p_note, ''), p_contributed_on)
+  returning id into contribution_id;
+  return contribution_id;
+end;
+$$;
 
 drop policy if exists "Users can manage their own clients" on public.clients;
 create policy "Users can manage their own clients"
